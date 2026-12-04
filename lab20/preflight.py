@@ -169,7 +169,46 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
     # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    path = Path(out_dir) / "results.jsonl"
+    if not path.is_file():
+        return [f"missing {path.as_posix()}"]
+    try:
+        recs = read_jsonl(path)
+    except (ValueError, OSError) as exc:
+        return [f"unreadable results.jsonl: {exc}"]
+
+    problems: list[str] = []
+    task_ids = {r.get("task_id") for r in recs}
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}: {sorted(map(str, task_ids))}")
+
+    fresh = fresh_db_hash()
+    for r in recs:
+        where = f"task_id={r.get('task_id')} trial={r.get('trial')} attempt={r.get('attempt')}"
+        schema = []
+        for key, typ in PILOT_REQUIRED.items():
+            val = r.get(key)
+            if key not in r:
+                schema.append(f"missing field '{key}'")
+            elif isinstance(val, bool) or not isinstance(val, typ):
+                schema.append(f"field '{key}' has wrong type {type(val).__name__}")
+        if isinstance(r.get("status"), str) and r["status"] not in {"pass", "fail", "error"}:
+            schema.append(f"invalid status {r['status']!r}")
+        for key, subkeys in (("agent_tokens", ("input", "cached_input", "output")), ("sim_tokens", ("input", "output"))):
+            tok = r.get(key)
+            if isinstance(tok, dict):
+                bad = [k for k in subkeys if not (isinstance(tok.get(k), int) and not isinstance(tok.get(k), bool))]
+                if bad:
+                    schema.append(f"{key} missing/non-int keys {bad}")
+        if schema:
+            problems.append(f"{where}: schema: " + "; ".join(schema))
+        if r.get("initial_db_hash") != fresh:
+            problems.append(f"{where}: dirty initial DB (initial_db_hash={str(r.get('initial_db_hash'))[:12]}... "
+                            f"!= fresh {fresh[:12]}...)")
+        if r.get("status") == "error" or r.get("termination_reason") == "infra_error":
+            problems.append(f"{where}: environment problem (status={r.get('status')}, "
+                            f"termination_reason={r.get('termination_reason')})")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -185,4 +224,23 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     minutes (1 decimal) or the budget figures.
     """
     # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    # Events may arrive in any order: sort by real time (tz-aware) before looking for consecutive failures.
+    events = sorted(((datetime.fromisoformat(e["ts"]), bool(e["ok"])) for e in health_events), key=lambda x: x[0])
+    longest_min, start, last = 0.0, None, None
+    for ts, ok in events:
+        if ok:
+            start = last = None  # one ok event breaks the streak
+            continue
+        if start is None:
+            start = ts
+        last = ts
+        longest_min = max(longest_min, (last - start).total_seconds() / 60.0)
+
+    if longest_min > window_min:
+        return True, (f"Simulator API failed continuously for {longest_min:.1f} min "
+                      f"(> {window_min:g} min window): switch to BFCL multi-turn.")
+    if spent_usd > budget_usd:
+        return True, (f"Spend ${spent_usd:.2f} exceeds budget ${budget_usd:.2f} "
+                      f"(longest failure streak {longest_min:.1f} min): switch to BFCL multi-turn.")
+    return False, (f"Stay on tau2-bench: longest simulator failure streak {longest_min:.1f} min "
+                   f"(<= {window_min:g} min) and spend ${spent_usd:.2f} <= budget ${budget_usd:.2f}.")
